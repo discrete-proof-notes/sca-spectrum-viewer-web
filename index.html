@@ -1,0 +1,283 @@
+<!doctype html>
+<!--
+MIT License
+
+Copyright (c) 2026 SCA 光谱查看器 contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+  <title>SCA 光谱查看器</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f4f5f1;
+      --ink: #172b29;
+      --muted: #496360;
+      --accent: #086c65;
+      --line: #ccd9d5;
+      font: 16px/1.55 system-ui, "Microsoft YaHei UI", sans-serif;
+      background: var(--paper);
+      color: var(--ink);
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main { max-width: 1080px; margin: auto; padding: clamp(18px, 5vw, 60px) clamp(12px, 4vw, 40px); }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    h1 { margin: 0; font-size: clamp(1.6rem, 4vw, 2.45rem); line-height: 1.2; letter-spacing: -.03em; }
+    #files { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
+    .open { cursor: pointer; display: inline-block; padding: 9px 17px; border-radius: 5px; background: var(--accent); color: white; font-weight: 650; }
+    :focus-visible, #files:focus-visible + .open { outline: 2px solid var(--accent); outline-offset: 3px; }
+    #status { margin: 14px 0; color: var(--muted); overflow-wrap: anywhere; }
+    #status.error { color: #9a3328; }
+    section { padding: clamp(12px, 3vw, 24px); background: white; border: 1px solid var(--line); border-radius: 8px; }
+    .scan-head { display: flex; gap: 8px 24px; flex-wrap: wrap; justify-content: space-between; align-items: baseline; }
+    .scan-head label { display: flex; align-items: center; gap: 8px; max-width: 100%; }
+    select { max-width: min(70vw, 340px); font: inherit; color: var(--ink); padding: 5px; border: 1px solid var(--line); border-radius: 4px; background: white; }
+    #range, .axis, #point { margin: 0; font-size: .875rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+    figure { margin: 20px 0 9px; }
+    canvas { display: block; width: 100%; height: clamp(260px, 47vw, 410px); }
+    #point { min-height: 1.5em; text-align: center; }
+    details { border-top: 1px solid var(--line); padding-top: 10px; }
+    summary { cursor: pointer; width: fit-content; font-weight: 650; }
+    .table-wrap { max-height: 350px; overflow: auto; margin-top: 8px; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: .875rem; }
+    th, td { padding: 6px 8px; text-align: right; border-bottom: 1px solid var(--line); }
+    th { position: sticky; top: 0; background: var(--paper); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>SCA 光谱查看器</h1>
+      <div>
+        <input id="files" type="file" accept=".sca" multiple>
+        <label class="open" for="files">打开 .SCA</label>
+      </div>
+    </header>
+    <p id="status" role="status">选择一个或多个 .SCA 文件。</p>
+    <section id="result" aria-label="扫描结果" hidden>
+      <div class="scan-head">
+        <label>文件 <select id="scan"></select></label>
+        <p id="range"></p>
+      </div>
+      <figure>
+        <p class="axis">扫描读数（原值）</p>
+        <canvas id="plot" role="img" aria-label="波长扫描曲线"></canvas>
+        <figcaption id="point"></figcaption>
+      </figure>
+      <details>
+        <summary>采样数据</summary>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="采样数据表">
+          <table>
+            <thead><tr><th scope="col">波长（nm）</th><th scope="col">扫描读数（原值）</th></tr></thead>
+            <tbody id="samples"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  </main>
+  <script>
+    "use strict";
+    const filesInput = document.getElementById("files");
+    const select = document.getElementById("scan");
+    const status = document.getElementById("status");
+    const result = document.getElementById("result");
+    const canvas = document.getElementById("plot");
+    const point = document.getElementById("point");
+    const context = canvas.getContext("2d");
+    const decoder = new TextDecoder();
+    const headerSize = 52;
+    const maximumFileSize = headerSize + 8 * 65536;
+    let scans = [];
+    let activeScan;
+    let chart;
+    let loadSequence = 0;
+
+    function readScan(buffer) {
+      if (buffer.byteLength < headerSize + 8 || buffer.byteLength > maximumFileSize) {
+        throw new Error("文件大小不符合扫描格式");
+      }
+      if (decoder.decode(new Uint8Array(buffer, 0, 14)) !== "<--M.SP.SCA-->" ||
+          decoder.decode(new Uint8Array(buffer, 17, 5)) !== "V1.00") {
+        throw new Error("仅支持 M.SP.SCA V1.00");
+      }
+      const bytes = new DataView(buffer);
+      const first = bytes.getUint16(28, true);
+      const last = bytes.getUint16(30, true);
+      const step = bytes.getUint16(32, true);
+      const span = Math.abs(last - first);
+      if (step === 0 || span % step !== 0 || buffer.byteLength !== headerSize + 8 * (span / step + 1)) {
+        throw new Error("扫描区间与数据长度不一致");
+      }
+      const count = span / step + 1;
+      const values = new Float64Array(count);
+      let min = Infinity;
+      let max = -Infinity;
+      for (let i = 0; i < count; i++) {
+        const value = bytes.getFloat64(headerSize + 8 * i, true);
+        if (!Number.isFinite(value)) throw new Error("文件含有无效读数");
+        values[i] = value;
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+      return { first, last, step, values, min, max };
+    }
+
+    function wavelength(scan, index) {
+      return (scan.first + Math.sign(scan.last - scan.first) * scan.step * index) / 10;
+    }
+
+    function drawChart(marker = null) {
+      if (!activeScan || result.hidden) return;
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      const ratio = window.devicePixelRatio || 1;
+      const pixelWidth = Math.round(width * ratio);
+      const pixelHeight = Math.round(height * ratio);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
+      const { first, last, values, min, max } = activeScan;
+      const left = 51;
+      const top = 15;
+      const right = width - 24;
+      const bottom = height - 45;
+      const ascending = first <= last;
+      const magnitude = Math.max(1, Math.abs(min), Math.abs(max));
+      const low = min / magnitude;
+      const high = max / magnitude;
+      const x = (i) => left + (right - left) * (values.length === 1 ? .5 :
+        (ascending ? i : values.length - 1 - i) / (values.length - 1));
+      const y = (value) => bottom - (bottom - top) * (low === high ? .5 :
+        (value / magnitude - low) / (high - low));
+      chart = { left, right, ascending };
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      context.clearRect(0, 0, width, height);
+      context.font = "12px system-ui, sans-serif";
+      context.fillStyle = "#496360";
+      context.strokeStyle = "#dce7e4";
+      context.lineWidth = 1;
+      context.textAlign = "right";
+      context.textBaseline = "middle";
+      for (let i = 0; i <= 4; i++) {
+        const gridY = bottom - (bottom - top) * i / 4;
+        context.beginPath();
+        context.moveTo(left, gridY);
+        context.lineTo(right, gridY);
+        context.stroke();
+        if (low !== high || i === 2) {
+          const tick = (low + (high - low) * i / 4) * magnitude;
+          context.fillText(Number(tick.toPrecision(4)).toString(), left - 7, gridY);
+        }
+      }
+      const start = Math.min(first, last) / 10;
+      const end = Math.max(first, last) / 10;
+      context.textAlign = "center";
+      for (let i = 0; i <= 4; i++) {
+        if (start !== end || i === 2) {
+          context.fillText(Number((start + (end - start) * i / 4).toFixed(2)),
+            left + (right - left) * i / 4, bottom + 13);
+        }
+      }
+      context.fillText("波长（nm）", (left + right) / 2, bottom + 34);
+      context.beginPath();
+      context.strokeStyle = "#086c65";
+      context.lineWidth = 1.6;
+      context.moveTo(x(0), y(values[0]));
+      for (let i = 1; i < values.length; i++) context.lineTo(x(i), y(values[i]));
+      context.stroke();
+      if (marker !== null || values.length === 1) {
+        const index = marker ?? 0;
+        context.fillStyle = "#086c65";
+        context.beginPath();
+        context.arc(x(index), y(values[index]), 4, 0, Math.PI * 2);
+        context.fill();
+      }
+    }
+
+    function showScan() {
+      activeScan = scans[Number(select.value)];
+      const { name, first, last, step, values } = activeScan;
+      const description = Math.min(first, last) / 10 + "–" + Math.max(first, last) / 10 +
+        " nm，间隔 " + step / 10 + " nm，" + values.length.toLocaleString("zh-CN") + " 点";
+      document.getElementById("range").textContent = description;
+      canvas.setAttribute("aria-label", name + " 波长扫描曲线，" + description);
+      point.textContent = "";
+      drawChart();
+      const rows = document.createDocumentFragment();
+      for (let i = 0; i < values.length; i++) {
+        const row = document.createElement("tr");
+        row.insertCell().textContent = wavelength(activeScan, i).toFixed(1);
+        row.insertCell().textContent = values[i].toString();
+        rows.append(row);
+      }
+      document.getElementById("samples").replaceChildren(rows);
+    }
+
+    filesInput.addEventListener("change", async () => {
+      const files = Array.from(filesInput.files);
+      if (!files.length) return;
+      const sequence = ++loadSequence;
+      filesInput.value = "";
+      status.classList.remove("error");
+      status.textContent = "正在读取文件…";
+      result.hidden = true;
+      const newScans = [];
+      const errors = [];
+      for (const file of files) {
+        try {
+          if (file.size > maximumFileSize) throw new Error("文件大小不符合扫描格式");
+          newScans.push({ name: file.name, ...readScan(await file.arrayBuffer()) });
+        } catch (error) {
+          errors.push(file.name + "（" + error.message + "）");
+        }
+        if (sequence !== loadSequence) return;
+      }
+      scans = newScans;
+      activeScan = undefined;
+      select.replaceChildren(...scans.map((scan, index) => new Option(scan.name, index)));
+      status.classList.toggle("error", errors.length > 0);
+      status.textContent = "已打开 " + scans.length + " 个文件" +
+        (errors.length ? "。读取失败：" + errors.join("、") : "。");
+      result.hidden = scans.length === 0;
+      if (scans.length) showScan();
+    });
+    select.addEventListener("change", showScan);
+    new ResizeObserver(() => drawChart()).observe(canvas);
+    canvas.addEventListener("pointermove", (event) => {
+      if (!activeScan || !chart) return;
+      const fraction = Math.max(0, Math.min(1, (event.offsetX - chart.left) / (chart.right - chart.left)));
+      const index = Math.round((chart.ascending ? fraction : 1 - fraction) * (activeScan.values.length - 1));
+      point.textContent = wavelength(activeScan, index).toFixed(1) + " nm，读数 " + activeScan.values[index].toFixed(4);
+      drawChart(index);
+    });
+    canvas.addEventListener("pointerleave", () => {
+      point.textContent = "";
+      drawChart();
+    });
+  </script>
+</body>
+</html>
